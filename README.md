@@ -23,6 +23,12 @@ with answers written straight into a preallocated output buffer.
 
 v3 measured about 23% faster than v2 on the 52,000-line practice case
 (scan only, in-process, best of repeated rounds: roughly 12.0 ms
-against 15.5 ms a run). Verified locally against all four public
-examples in the kit, byte for byte, and against v2 on 60,000 fuzzed
-messy lines with identical output.
+against 15.5 ms a run). v4 adds a space-first branch order (space is
+the commonest non-digit byte), an unzeroed output buffer, the output
+position passed by value instead of captured, a hoisted input length,
+and a three-digit inner loop; measured in separate processes over
+five sittings it ran about 12.5 ms against v3's about 12.9 ms a run
+on the practice case (roughly 3% faster, ahead in every sitting).
+Verified locally against all four public examples in the kit, byte
+for byte, and against v3 on 60,000 fuzzed messy lines with identical
+output.

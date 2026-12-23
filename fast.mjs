@@ -1,4 +1,4 @@
-// Fastest Phone Normalizer, v3: one pass over the input bytes.
+// Fastest Phone Normalizer, v4: one pass over the input bytes.
 //
 // What changed from v2, each step measured on the 52,000-line practice
 // case before it was kept (in-process, best of repeated rounds):
@@ -19,6 +19,33 @@
 // table, writing digits straight into the output buffer, Uint8Array
 // .set copies, and inlining the per-line decision into the LF branch
 // all came out slower than this shape.
+//
+// v4 adds a few more measured steps. A space is the most common
+// non-digit byte in the practice input (about 121,000 of them, ahead
+// of LF's 52,000), so the space branch now sits directly after the
+// digit branch instead of behind the LF, CR and plus tests and inside
+// the seven-way separator chain; the rarer separators keep their own
+// shorter chain after LF. The output buffer is allocated without
+// zeroing it (see run()): every byte that is returned is written
+// first, so paying to clear a megabyte up front is pure waste. The
+// output position is passed into decide() and invalid() and returned
+// instead of being a variable they capture and mutate, and the input
+// length is hoisted out of the walk. Digit runs average three digits
+// in the practice input, so the inner loop takes up to three digits
+// per turn. Measured together on the practice case, separate
+// processes, best of repeated batches, five sittings: about 12.5 ms
+// a run against v3's about 12.9 ms on the same machine at the same
+// sitting (roughly 3% faster, ahead in every sitting). An earlier
+// sitting seemed to show a much larger gain for the space branch and
+// the unzeroed buffer alone; it did not reproduce once the machine
+// was quiet, so those two are kept as principled but unproven, and
+// the claim rests on the whole set measured together.
+// Measured and rejected this round: unsigned digit comparisons,
+// removing the last-LF tracking, an early length range in decide(),
+// a shifted mask test, a separator range test, a folded letter test,
+// while-loop answer copies on their own, finding each line end with
+// indexOf, and fusing the digit run into the following spaces or LF
+// (no gain over the changes above, and more edge cases to get wrong).
 //
 // The program reads the one .in file in the input directory and
 // writes the matching .out file, as the brief requires.
@@ -76,13 +103,19 @@ for (const [code, trunk, lens] of TABLE) {
 // empty line answers 8 bytes for 1 input byte, and no answer is
 // longer than 16 bytes, so 8x the input always fits.
 function run(outSize) {
-  const out = new Uint8Array(outSize);
+  // Unzeroed on purpose: op only ever advances over bytes written
+  // below, and the returned subarray ends at op, so no stale byte
+  // can reach the output file.
+  const out = Buffer.allocUnsafe(outSize);
   let op = 0;
   const digits = new Uint8Array(64); // ASCII digits of the current line
 
-  function invalid() {
-    out[op++] = 73; out[op++] = 78; out[op++] = 86; out[op++] = 65;
-    out[op++] = 76; out[op++] = 73; out[op++] = 68; out[op++] = 10;
+  // op travels by value in and out of decide()/invalid() so the walk
+  // keeps it in a local instead of a captured, mutated variable.
+  function invalid(op) {
+    out[op] = 73; out[op + 1] = 78; out[op + 2] = 86; out[op + 3] = 65;
+    out[op + 4] = 76; out[op + 5] = 73; out[op + 6] = 68; out[op + 7] = 10;
+    return op + 8;
   }
 
   // Extension tail buf[s..e): a marker (x, ext, ext., extension or #,
@@ -113,78 +146,86 @@ function run(outSize) {
   }
 
   // Decide the collected line: n digits in digits[], plus flag, bad flag.
-  function decide(n, plus, bad) {
+  function decide(n, plus, bad, op) {
     if (op + 16 > out.length) throw 0; // caller retries, bigger buffer
-    if (bad || n === 0) return invalid();
+    if (bad || n === 0) return invalid(op);
     // International prefix: +, 00, 011, a lone trunk 0 (INVALID), the
     // ten-digit North American national form, or a bare calling code.
     let start = 0;
     if (!plus) {
       if (n >= 2 && digits[0] === 48 && digits[1] === 48) start = 2;
       else if (n >= 3 && digits[0] === 48 && digits[1] === 49 && digits[2] === 49) start = 3;
-      else if (digits[0] === 48) return invalid();
+      else if (digits[0] === 48) return invalid(op);
       else if (n === 10 && digits[0] >= 50) {
         out[op++] = 43; out[op++] = 49;
         for (let i = 0; i < 10; i++) out[op++] = digits[i];
         out[op++] = 10;
-        return;
+        return op;
       }
     }
     const m = n - start;
-    if (m < 2) return invalid();
+    if (m < 2) return invalid(op);
     // ASCII digits to a table key: d0*100 + d1*10 + d2 - 5328, since
     // 48*100 + 48*10 + 48 = 5328; likewise -528 for two digits.
     const packed = m >= 3
       ? T3[digits[start] * 100 + digits[start + 1] * 10 + digits[start + 2] - 5328]
       : T2[digits[start] * 10 + digits[start + 1] - 528];
-    if (!packed) return invalid();
+    if (!packed) return invalid(op);
     const codeLen = (packed >> 13) & 3;
     // Drop one trunk 0 where the table gives the country one.
     let nat = start + codeLen;
     if ((packed & 32768) && nat < n && digits[nat] === 48) nat++;
     const natLen = n - nat;
-    if (natLen > 11 || !(packed & (1 << natLen))) return invalid();
+    if (natLen > 11 || !(packed & (1 << natLen))) return invalid(op);
     const first = digits[nat];
     if (first === 48 &&
         !(codeLen === 2 && digits[start] === 51 && digits[start + 1] === 57))
-      return invalid(); // national part begins 0; Italy (+39) keeps its 0
-    if (codeLen === 1 && first < 50) return invalid(); // +1 begins 2-9
+      return invalid(op); // national part begins 0; Italy (+39) keeps its 0
+    if (codeLen === 1 && first < 50) return invalid(op); // +1 begins 2-9
     out[op++] = 43;
     for (let i = start; i < start + codeLen; i++) out[op++] = digits[i];
     for (let i = nat; i < n; i++) out[op++] = digits[i];
     out[op++] = 10;
+    return op;
   }
 
   // One walk over the buffer. State per line: digit count, plus, bad.
+  // Branch order follows byte frequency in real input: digits first
+  // (inner run), then space, then LF, then the rarer separators.
   let n = 0, plus = 0, bad = 0, lastLF = -1;
-  for (let i = 0; i < buf.length; i++) {
+  const len = buf.length;
+  for (let i = 0; i < len; i++) {
     let c = buf[i];
     if (c >= 48 && c <= 57) {
       // A digit run: stay in this tight loop until a non-digit.
       // Past the end of the buffer buf[i] is undefined, which ends
       // the run; the i-- then lets the outer step finish the walk.
-      do { digits[n++] = c; c = buf[++i]; } while (c >= 48 && c <= 57);
+      do { digits[n++] = c; c = buf[++i];
+        if (c >= 48 && c <= 57) { digits[n++] = c; c = buf[++i];
+          if (c >= 48 && c <= 57) { digits[n++] = c; c = buf[++i]; } }
+      } while (c >= 48 && c <= 57);
       i--;
     }
-    else if (c === 10) { decide(n, plus, bad); n = 0; plus = 0; bad = 0; lastLF = i; }
-    else if (c === 13) { /* CR of a CR LF line end: not part of the line */ }
+    else if (c === 32) { /* space, the commonest separator */ }
+    else if (c === 10) { op = decide(n, plus, bad, op); n = 0; plus = 0; bad = 0; lastLF = i; }
+    else if (c === 45 || c === 40 || c === 41 || c === 46 || c === 47 || c === 9) { /* rarer separator noise */ }
     else if (c === 43) { if (plus || n > 0) bad = 1; plus = 1; }
-    else if (c === 32 || c === 9 || c === 45 || c === 46 || c === 47 || c === 40 || c === 41) { /* separator noise */ }
+    else if (c === 13) { /* CR of a CR LF line end: not part of the line */ }
     else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 35) {
       // First letter or #: the rest of the line must be an extension tail.
       let e = i;
-      while (e < buf.length && buf[e] !== 10) e++;
+      while (e < len && buf[e] !== 10) e++;
       let tailEnd = e;
       if (tailEnd > i && buf[tailEnd - 1] === 13) tailEnd--;
       if (!validTail(i, tailEnd)) bad = 1;
-      decide(n, plus, bad);
+      op = decide(n, plus, bad, op);
       n = 0; plus = 0; bad = 0; lastLF = e;
       i = e; // loop step moves past the LF (or ends the walk)
     } else bad = 1;
   }
   // Last line without its LF, if it holds anything but CRs.
-  for (let i = lastLF + 1; i < buf.length; i++) {
-    if (buf[i] !== 13) { decide(n, plus, bad); break; }
+  for (let i = lastLF + 1; i < len; i++) {
+    if (buf[i] !== 13) { op = decide(n, plus, bad, op); break; }
   }
   return out.subarray(0, op);
 }
